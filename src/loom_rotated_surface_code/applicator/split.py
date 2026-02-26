@@ -54,26 +54,41 @@ def split_consistency_check(
             f"The split operation is not supported for {type(block)} blocks."
         )
     position = operation.split_position
+    ancilla_split = operation.split_type == "ancilla"
     if len(block.logical_x_operators) >= 2 or len(block.logical_z_operators) >= 2:
         raise NotImplementedError(
             "Splitting blocks with more than one logical operator is not supported."
         )
     if operation.orientation == Orientation.HORIZONTAL:
-        if position >= block.size[1]:
-            raise ValueError(
-                f"Split position {position} is larger than the width of the block "
-                f"({block.size[1]})."
-            )
-        if position in (0, block.size[1] - 1):
-            raise ValueError("Split position cannot be at the edge of the block.")
+        if ancilla_split:
+            if position <= 0 or position >= block.size[1] - 1:
+                raise ValueError(
+                    "Ancilla split position must be within the interior rows of the "
+                    "block."
+                )
+        else:
+            if position >= block.size[1]:
+                raise ValueError(
+                    f"Split position {position} is larger than the width of the block "
+                    f"({block.size[1]})."
+                )
+            if position in (0, block.size[1] - 1):
+                raise ValueError("Split position cannot be at the edge of the block.")
     else:
-        if position >= block.size[0]:
-            raise ValueError(
-                f"Split position {position} is larger than the height of the block "
-                f"({block.size[0]})."
-            )
-        if position in (0, block.size[0] - 1):
-            raise ValueError("Split position cannot be at the edge of the block.")
+        if ancilla_split:
+            if position <= 0 or position >= block.size[0] - 1:
+                raise ValueError(
+                    "Ancilla split position must be within the interior columns of "
+                    "the block."
+                )
+        else:
+            if position >= block.size[0]:
+                raise ValueError(
+                    f"Split position {position} is larger than the height of the block "
+                    f"({block.size[0]})."
+                )
+            if position in (0, block.size[0] - 1):
+                raise ValueError("Split position cannot be at the edge of the block.")
 
     return block
 
@@ -159,6 +174,7 @@ def split_stabilizers(
     block: RotatedSurfaceCode,
     operation: Split,
     qubits_to_measure: tuple[tuple[int, ...], ...],
+    ancilla_split: bool,
 ) -> tuple[list[Stabilizer], list[Stabilizer], list[Stabilizer], list[Stabilizer]]:
     """
     Split the initial block's stabilizers into two lists of stabilizers, once for
@@ -196,33 +212,83 @@ def split_stabilizers(
     split_is_vertical = operation.orientation == Orientation.VERTICAL
     split_position = operation.split_position
 
-    #    C.1) Find stabilizers which are completely removed
-    stabs_to_remove = [
-        stab
-        for stab in block.stabilizers
-        if any(q in qubits_to_measure for q in stab.data_qubits)
-    ]
-    #    C.2) Find stabilizers which have to be reduced in weight
-    old_stabs_to_reduce_weight = [
-        stab
-        for stab in stabs_to_remove
-        if stab.pauli[0] != boundary_type
-        and len([q for q in stab.data_qubits if q in qubits_to_measure]) == 2
-        and len(stab.data_qubits) == 4
-    ]
-    #    C.3) Create new stabilizers with reduced weight
-    new_stabs_reduced_weight = [
-        Stabilizer(
-            pauli="".join(
-                stab.pauli[i]
-                for i, q in enumerate(stab.data_qubits)
-                if q not in qubits_to_measure
-            ),
-            data_qubits=[q for q in stab.data_qubits if q not in qubits_to_measure],
-            ancilla_qubits=stab.ancilla_qubits,
-        )
-        for stab in old_stabs_to_reduce_weight
-    ]
+    if ancilla_split:
+        axis = 0 if split_is_vertical else 1
+        split_axis_position = split_position + block.upper_left_qubit[axis]
+
+        def is_left_of_split(qb: tuple[int, ...]) -> bool:
+            return qb[axis] < split_axis_position
+
+        def is_right_of_split(qb: tuple[int, ...]) -> bool:
+            return qb[axis] > split_axis_position
+
+        stabs_to_remove = [
+            stab
+            for stab in block.stabilizers
+            if any(is_left_of_split(q) for q in stab.data_qubits)
+            and any(is_right_of_split(q) for q in stab.data_qubits)
+        ]
+        old_stabs_to_reduce_weight = [
+            stab
+            for stab in stabs_to_remove
+            if stab.pauli[0] != boundary_type and len(stab.data_qubits) == 4
+        ]
+        new_stabs_reduced_weight = []
+        for stab in old_stabs_to_reduce_weight:
+            left_qubits = [q for q in stab.data_qubits if is_left_of_split(q)]
+            right_qubits = [q for q in stab.data_qubits if is_right_of_split(q)]
+            if len(left_qubits) != 2 or len(right_qubits) != 2:
+                raise ValueError(
+                    "Ancilla split expects 4-body stabilizers crossing the split to "
+                    "have two data qubits on each side."
+                )
+            if stab.ancilla_qubits:
+                ancilla = stab.ancilla_qubits[0]
+                use_left = ancilla[axis] < split_axis_position
+            else:
+                use_left = True
+            kept_qubits = left_qubits if use_left else right_qubits
+            new_stabs_reduced_weight.append(
+                Stabilizer(
+                    pauli="".join(
+                        stab.pauli[i]
+                        for i, q in enumerate(stab.data_qubits)
+                        if q in kept_qubits
+                    ),
+                    data_qubits=kept_qubits,
+                    ancilla_qubits=stab.ancilla_qubits,
+                )
+            )
+    else:
+        #    C.1) Find stabilizers which are completely removed
+        stabs_to_remove = [
+            stab
+            for stab in block.stabilizers
+            if any(q in qubits_to_measure for q in stab.data_qubits)
+        ]
+        #    C.2) Find stabilizers which have to be reduced in weight
+        old_stabs_to_reduce_weight = [
+            stab
+            for stab in stabs_to_remove
+            if stab.pauli[0] != boundary_type
+            and len([q for q in stab.data_qubits if q in qubits_to_measure]) == 2
+            and len(stab.data_qubits) == 4
+        ]
+        #    C.3) Create new stabilizers with reduced weight
+        new_stabs_reduced_weight = [
+            Stabilizer(
+                pauli="".join(
+                    stab.pauli[i]
+                    for i, q in enumerate(stab.data_qubits)
+                    if q not in qubits_to_measure
+                ),
+                data_qubits=[
+                    q for q in stab.data_qubits if q not in qubits_to_measure
+                ],
+                ancilla_qubits=stab.ancilla_qubits,
+            )
+            for stab in old_stabs_to_reduce_weight
+        ]
 
     new_stabilizers = [
         stab for stab in block.stabilizers if stab not in stabs_to_remove
@@ -610,6 +676,42 @@ def split(  # pylint: disable=line-too-long, too-many-locals
     block = split_consistency_check(interpretation_step, operation)
     split_is_vertical = operation.orientation == Orientation.VERTICAL
     split_position = operation.split_position
+    ancilla_split = operation.split_type == "ancilla"
+    if ancilla_split:
+        axis = 0 if split_is_vertical else 1
+        desired_position = block.upper_left_qubit[axis] + split_position
+        data_axis_values = sorted({q[axis] for q in block.data_qubits})
+        data_min = data_axis_values[0]
+        data_max = data_axis_values[-1]
+        ancilla_axis_values = {
+            aq[axis]
+            for stab in block.stabilizers
+            for aq in stab.ancilla_qubits
+            if data_min < aq[axis] < data_max
+        }
+        if not ancilla_axis_values:
+            raise ValueError(
+                "Ancilla split requires interior ancilla coordinates to be present."
+            )
+        nearest_ancilla = min(
+            ancilla_axis_values,
+            key=lambda coord: (abs(coord - desired_position), coord),
+        )
+        left_data = next(
+            (coord for coord in reversed(data_axis_values) if coord < nearest_ancilla),
+            None,
+        )
+        right_data = next(
+            (coord for coord in data_axis_values if coord > nearest_ancilla),
+            None,
+        )
+        if left_data is None or right_data is None:
+            raise ValueError(
+                "Ancilla split must occur between interior data columns/rows."
+            )
+        split_axis_position = (left_data + right_data) / 2.0
+        split_position = split_axis_position - block.upper_left_qubit[axis]
+        object.__setattr__(operation, "split_position", split_position)
 
     # A) - DATA QUBITS
     #    Find data qubits to be measured, the initial block will be split into two
@@ -620,17 +722,21 @@ def split(  # pylint: disable=line-too-long, too-many-locals
     )
     boundary_qubits = block.boundary_qubits(split_boundary)
     boundary_type = block.boundary_type(split_boundary)
-    shift_vector = (
-        split_is_vertical * split_position,
-        (not split_is_vertical) * split_position,
-        0,
-    )
-    qubits_to_measure = tuple(
-        tuple(
-            coord1 + coord2 for coord1, coord2 in zip(qubit, shift_vector, strict=True)
+    if ancilla_split:
+        qubits_to_measure = tuple()
+    else:
+        shift_vector = (
+            split_is_vertical * split_position,
+            (not split_is_vertical) * split_position,
+            0,
         )
-        for qubit in boundary_qubits
-    )
+        qubits_to_measure = tuple(
+            tuple(
+                coord1 + coord2
+                for coord1, coord2 in zip(qubit, shift_vector, strict=True)
+            )
+            for qubit in boundary_qubits
+        )
 
     # block 1 is either the left or top block
     qubits_block_1 = [
@@ -652,11 +758,14 @@ def split(  # pylint: disable=line-too-long, too-many-locals
     # B) - CIRCUIT
     #    B.1) Create classical channels for all data qubit measurements
     #    B.2) Create a measurement circuit for every measured data qubit
-    split_circuit, cbits = create_split_circuit(
-        interpretation_step, block, operation, qubits_to_measure, boundary_type
-    )
-    #    B.3) Append the measurement circuits to the InterpretationStep circuit
-    interpretation_step.append_circuit_MUT(split_circuit, same_timeslice)
+    if ancilla_split:
+        cbits = []
+    else:
+        split_circuit, cbits = create_split_circuit(
+            interpretation_step, block, operation, qubits_to_measure, boundary_type
+        )
+        #    B.3) Append the measurement circuits to the InterpretationStep circuit
+        interpretation_step.append_circuit_MUT(split_circuit, same_timeslice)
 
     # C) - STABILIZERS
     #    C.1) Find stabilizers which are completely removed
@@ -668,7 +777,56 @@ def split(  # pylint: disable=line-too-long, too-many-locals
         new_stabs_block_2,
         old_stabs_to_reduce_weight,
         new_stabs_reduced_weight,
-    ) = split_stabilizers(block, operation, qubits_to_measure)
+    ) = split_stabilizers(block, operation, qubits_to_measure, ancilla_split)
+
+    def remap_ancilla_basis(stabilizers: list[Stabilizer]) -> list[Stabilizer]:
+        lattice = interpretation_step.lattice
+        if lattice is None or not hasattr(lattice, "get_ancilla_basis_index_for_data"):
+            return stabilizers
+        if not hasattr(lattice, "get_subgrid_id"):
+            return stabilizers
+
+        updated_stabs = []
+        for stab in stabilizers:
+            if not stab.ancilla_qubits:
+                updated_stabs.append(stab)
+                continue
+
+            subgrid_ids = {
+                lattice.get_subgrid_id(qb)
+                for qb in stab.data_qubits
+                if lattice.get_subgrid_id(qb) is not None
+            }
+            if not subgrid_ids or len(subgrid_ids) > 1:
+                updated_stabs.append(stab)
+                continue
+
+            subgrid_id = next(iter(subgrid_ids))
+            data_qb = next(
+                qb for qb in stab.data_qubits if lattice.get_subgrid_id(qb) == subgrid_id
+            )
+            basis = lattice.get_ancilla_basis_index_for_data(data_qb)
+            ancillas = []
+            for qb in stab.ancilla_qubits:
+                candidate = (qb[0], qb[1], basis)
+                if candidate not in ancillas:
+                    ancillas.append(candidate)
+            if tuple(ancillas) == tuple(stab.ancilla_qubits):
+                updated_stabs.append(stab)
+                continue
+            updated_stabs.append(
+                Stabilizer(
+                    pauli=stab.pauli,
+                    data_qubits=stab.data_qubits,
+                    ancilla_qubits=tuple(ancillas),
+                    uuid=stab.uuid,
+                )
+            )
+
+        return updated_stabs
+
+    new_stabs_block_1 = remap_ancilla_basis(new_stabs_block_1)
+    new_stabs_block_2 = remap_ancilla_basis(new_stabs_block_2)
 
     #    C.5) Update `stabilizer_evolution` and `stabilizer_updates` for the
     #         stabilizers which have been reduced in weight

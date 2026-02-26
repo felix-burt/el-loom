@@ -71,6 +71,82 @@ def default_circuit(pauli_str: str) -> Circuit:
     )
 
 
+def build_distributed_ghz_syndrome_circuit(
+    name: str,
+    ancilla_channels: list[Channel],
+    data_groups: list[list[tuple[Channel, str]]],
+    cbit_channels: list[Channel],
+) -> Circuit:
+    """
+    Construct a distributed GHZ-style syndrome extraction circuit.
+
+    Parameters
+    ----------
+    name : str
+        Name of the circuit.
+    ancilla_channels : list[Channel]
+        Ancilla channels, one per sub-grid group.
+    data_groups : list[list[tuple[Channel, str]]]
+        Data channels grouped by sub-grid. Each entry is a list of
+        (data_channel, pauli_char) pairs for that ancilla.
+    cbit_channels : list[Channel]
+        Classical channels, one per ancilla.
+
+    Returns
+    -------
+    Circuit
+        Circuit containing GHZ prep, entangling, and measurements.
+    """
+    if not ancilla_channels:
+        raise ValueError("At least one ancilla channel is required.")
+    if len(ancilla_channels) != len(data_groups):
+        raise ValueError("Ancilla channels and data groups must have the same length.")
+    if len(ancilla_channels) != len(cbit_channels):
+        raise ValueError("Ancilla channels and cbit channels must have the same length.")
+
+    reset_layer = [Circuit("Reset_0", channels=[anc]) for anc in ancilla_channels]
+
+    ghz_prep = []
+    if len(ancilla_channels) > 1:
+        ghz_prep.append(
+            [
+                Circuit(
+                    "epr",
+                    channels=[ancilla_channels[0], ancilla_channels[1]],
+                )
+            ]
+        )
+        for anc in ancilla_channels[2:]:
+            ghz_prep.append([Circuit("CX", channels=[ancilla_channels[0], anc])])
+
+    max_len = max((len(group) for group in data_groups), default=0)
+    entangle_layers = []
+    for idx in range(max_len):
+        layer = []
+        for ancilla, group in zip(ancilla_channels, data_groups, strict=True):
+            if idx < len(group):
+                data_chan, pauli_char = group[idx]
+                layer.append(
+                    Circuit(f"C{pauli_char}", channels=[ancilla, data_chan])
+                )
+        entangle_layers.append(layer)
+
+    hadamard = [Circuit("H", channels=[anc]) for anc in ancilla_channels]
+    measurement = [
+        Circuit("Measurement", channels=[anc, cbit])
+        for anc, cbit in zip(ancilla_channels, cbit_channels, strict=True)
+    ]
+
+    ops_list = [reset_layer] + ghz_prep + entangle_layers + [
+        hadamard,
+        measurement,
+    ]
+
+    circuit_seq = tuple(tuple(layer) for layer in ops_list)
+
+    return Circuit(name=name, circuit=circuit_seq)
+
+
 @dataclass(config=dataclass_config)
 class SyndromeCircuit:
     """

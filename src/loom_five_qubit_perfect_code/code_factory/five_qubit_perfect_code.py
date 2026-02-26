@@ -20,6 +20,7 @@ limitations under the License.
 
 from __future__ import annotations
 from uuid import uuid4
+from dataclasses import replace
 from functools import cached_property
 from pydantic.dataclasses import dataclass
 
@@ -156,10 +157,14 @@ class FiveQubitPerfectCode(Block):
             stabilizer_to_circuit=stabilizer_to_circuit,
             skip_validation=skip_validation,
         )
-        if position == (0, 0):
-            return block
+        if position != (0, 0):
+            block = block.shift(position)
 
-        return block.shift(position)
+        new_stabs = lattice.apply_distributed_ancillas(block.stabilizers)
+        if new_stabs != tuple(block.stabilizers):
+            block = replace(block, stabilizers=new_stabs, skip_validation=True)
+
+        return block
 
     @staticmethod
     def generate_syndrome_extraction_circuits(pauli: str) -> SyndromeCircuit:

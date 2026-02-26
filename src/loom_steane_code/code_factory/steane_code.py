@@ -18,6 +18,7 @@ limitations under the License.
 # pylint: disable=duplicate-code
 from __future__ import annotations
 from functools import cached_property
+from dataclasses import replace
 from uuid import uuid4
 from pydantic.dataclasses import dataclass
 
@@ -145,10 +146,14 @@ class SteaneCode(Block):
             skip_validation=skip_validation,
         )
 
-        if position == (0, 0):
-            return block
+        if position != (0, 0):
+            block = block.shift(position)
 
-        return block.shift(position)
+        new_stabs = lattice.apply_distributed_ancillas(block.stabilizers)
+        if new_stabs != tuple(block.stabilizers):
+            block = replace(block, stabilizers=new_stabs, skip_validation=True)
+
+        return block
 
     @staticmethod
     def generate_syndrome_extraction_circuits(pauli: str) -> SyndromeCircuit:

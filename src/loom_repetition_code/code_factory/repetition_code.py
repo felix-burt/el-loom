@@ -18,6 +18,7 @@ limitations under the License.
 # pylint: disable=duplicate-code
 from __future__ import annotations
 from uuid import uuid4
+from dataclasses import replace
 from pydantic.dataclasses import dataclass
 
 from loom.eka import (
@@ -171,10 +172,14 @@ class RepetitionCode(Block):
             logical_z_operators=[logical_z_operator],
             skip_validation=skip_validation,
         )
-        if position == (0,):
-            return block
+        if position != (0,):
+            block = block.shift(position)
 
-        return block.shift(position)
+        new_stabs = lattice.apply_distributed_ancillas(block.stabilizers)
+        if new_stabs != tuple(block.stabilizers):
+            block = replace(block, stabilizers=new_stabs, skip_validation=True)
+
+        return block
 
     @property
     def check_type(self) -> str:

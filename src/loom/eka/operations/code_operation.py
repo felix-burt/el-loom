@@ -18,7 +18,7 @@ limitations under the License.
 from functools import partial
 
 from pydantic.dataclasses import dataclass
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 
 from .base_operation import Operation
@@ -341,17 +341,48 @@ class Split(CodeOperation):
         Orientation along which to split the block. E.g. if Orientation.HORIZONTAL, the
         block will be split in a horizontal cut, leaving two blocks with adjacent top
         and bottom boundaries.
-    split_position : int
+    split_position : int | float
         Position at which to split the block, distance to the (0,0) corner of the block.
+        For ancilla splits, this is snapped to the nearest ancilla column/row.
+    split_type : str
+        Split mode. Use "data" to measure a data row/column or "ancilla" to split
+        at the nearest ancilla column/row.
     """
 
     input_block_name: str
     output_blocks_name: tuple[str, str]
     orientation: Orientation
-    split_position: int
-    _position_error = field_validator("split_position", mode="before")(
-        partial(larger_than_zero_error, arg_name="split_position")
-    )
+    split_position: int | float
+    split_type: str = Field(default="data")
+
+    @field_validator("split_type", mode="before")
+    @classmethod
+    def _validate_split_type(cls, value: str) -> str:
+        if value is None:
+            return "data"
+        if not isinstance(value, str):
+            raise TypeError("split_type must be a string.")
+        normalized = value.lower()
+        if normalized not in ("data", "ancilla"):
+            raise ValueError("split_type must be either 'data' or 'ancilla'.")
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_split_position(self):
+        position = self.split_position
+        if isinstance(position, bool) or not isinstance(position, (int, float)):
+            raise TypeError("split_position must be a number.")
+        if position <= 0:
+            raise ValueError("split_position must be larger than zero.")
+        if self.split_type == "data":
+            if isinstance(position, float):
+                if not position.is_integer():
+                    raise ValueError(
+                        "split_position must be an integer for split_type='data'."
+                    )
+                position = int(position)
+            object.__setattr__(self, "split_position", position)
+        return self
 
 
 @dataclass(config=dataclass_config)

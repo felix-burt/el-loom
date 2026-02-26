@@ -178,6 +178,10 @@ STR_RESET = frozenset(
 )
 STR_MEAS = frozenset({"measurement", "measure_z", "measure_x", "measure_y"})
 
+EPR_OP_SIGNATURE = frozenset(
+    {OpSignature.two_qubit_op_signature(name="epr")}
+)
+
 CLIFFORD_GATES_SIGNATURE = frozenset(
     chain(
         (
@@ -199,6 +203,7 @@ ALL_EKA_OP_SIGNATURES = frozenset(
     | BOOL_LOGIC_OP_SIGNATURE
     | CLIFFORD_GATES_SIGNATURE
     | NONCLIFFORD_GATES_SIGNATURE
+    | EPR_OP_SIGNATURE
     | UTILS_SIGNATURE
 )
 

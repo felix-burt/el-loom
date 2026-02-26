@@ -18,6 +18,10 @@ dependencies = [
 
     # Supported executors
     "stim (>=1.14.0,<2.0.0)",
+    "pymatching (>=2.3.1,<3.0.0)",
+    "pandas (>=3.0.0,<4.0.0)",
+    "ldpc (>=2.4.1,<3.0.0)",
+    "sinter (>=1.15.0,<2.0.0)",
 ]
 
 [tool.poetry]

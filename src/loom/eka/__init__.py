@@ -26,7 +26,13 @@ from .circuit_algorithms import (
     extract_syndrome_circuit,
 )
 from .eka import Eka
-from .lattice import Lattice, LatticeType
+from .lattice import (
+    Lattice,
+    LatticeType,
+    SeparatedSubgridLattice,
+    BoundaryAncillaSquareLattice,
+    BoundaryAncillaSquareLatticeSubgridIndex,
+)
 from .logical_state import LogicalState
 from .matrices import ClassicalParityCheckMatrix, ParityCheckMatrix
 from .pauli_operator import PauliOperator

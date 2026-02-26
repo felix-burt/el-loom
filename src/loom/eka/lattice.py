@@ -19,7 +19,7 @@ from enum import Enum
 import itertools
 
 from pydantic.dataclasses import dataclass
-from pydantic import field_validator, ValidationInfo
+from pydantic import field_validator, ValidationInfo, Field
 import numpy as np
 
 from .utilities import (
@@ -34,6 +34,8 @@ class LatticeType(str, Enum):
     LINEAR = "linear"
     TRIANGLE_2D = "triangle_2d"
     SQUARE_2D = "square_2d"
+    SQUARE_2D_BOUNDARY_ANC = "square_2d_boundary_anc"
+    SQUARE_2D_BOUNDARY_ANC_SUBGRID = "square_2d_boundary_anc_subgrid"
     SQUARE_2D_0ANC = "square_2d_0anc"
     SQUARE_2D_2ANC = "square_2d_2anc"
     CAIRO_PENT_2D = "cairo_pent_2d"
@@ -41,6 +43,7 @@ class LatticeType(str, Enum):
     OCT_2D = "oct_2d"
     POLY_2D = "poly_2D"
     CUBE_3D = "cube_3d"
+    SEPARATED_SUBGRID = "separated_subgrid"
     CUSTOM = "custom"
 
 
@@ -82,12 +85,96 @@ class Lattice:
         function such as `Block` creation which behave differently for different lattice
         types. Default is LatticeType.CUSTOM which means the lattice is created by the
         user.
+    subgrid_map : dict[tuple[int, ...], int]
+        Mapping of qubit coordinates to sub-grid identifiers. If a coordinate is not
+        present in the map, it is considered to be unassigned to a sub-grid.
     """
 
     basis_vectors: tuple[tuple[float, ...], ...]
     lattice_vectors: tuple[tuple[float, ...], ...]
     size: tuple[int, ...] | None = None
     lattice_type: LatticeType = LatticeType.CUSTOM
+    subgrid_map: dict[tuple[int, ...], int] = Field(
+        default_factory=dict, validate_default=True
+    )
+
+    def get_subgrid_id(self, coord: tuple[int, ...]) -> int | None:
+        """
+        Return the sub-grid identifier for a coordinate or None if not assigned.
+        """
+        return self.subgrid_map.get(coord)
+
+    def apply_distributed_ancillas(
+        self,
+        stabilizers: tuple["Stabilizer", ...] | list["Stabilizer"],
+    ) -> tuple["Stabilizer", ...]:
+        """
+        Ensure stabilizers have per-subgrid ancillas when they span multiple subgrids.
+        """
+        if not stabilizers:
+            return tuple(stabilizers)
+
+        from .stabilizer import Stabilizer
+
+        def basis_for(data_qb: tuple[int, ...]) -> int:
+            if hasattr(self, "get_ancilla_basis_index_for_data"):
+                return self.get_ancilla_basis_index_for_data(data_qb)
+            return 1
+
+        updated = []
+        for stab in stabilizers:
+            if not stab.ancilla_qubits:
+                updated.append(stab)
+                continue
+
+            subgrid_ids = {
+                self.get_subgrid_id(qb)
+                for qb in stab.data_qubits
+                if self.get_subgrid_id(qb) is not None
+            }
+            if len(subgrid_ids) <= 1:
+                if not subgrid_ids:
+                    updated.append(stab)
+                    continue
+                subgrid_id = next(iter(subgrid_ids))
+                data_qb = next(
+                    qb for qb in stab.data_qubits if self.get_subgrid_id(qb) == subgrid_id
+                )
+                basis = basis_for(data_qb)
+                ancillas = tuple((qb[0], qb[1], basis) for qb in stab.ancilla_qubits)
+                if ancillas == tuple(stab.ancilla_qubits):
+                    updated.append(stab)
+                    continue
+                updated.append(
+                    Stabilizer(
+                        pauli=stab.pauli,
+                        data_qubits=stab.data_qubits,
+                        ancilla_qubits=ancillas,
+                        uuid=stab.uuid,
+                    )
+                )
+                continue
+
+            base_anc = stab.ancilla_qubits[0]
+            ancillas = []
+            for subgrid_id in sorted(subgrid_ids):
+                data_qb = next(
+                    qb
+                    for qb in stab.data_qubits
+                    if self.get_subgrid_id(qb) == subgrid_id
+                )
+                basis = basis_for(data_qb)
+                ancillas.append((base_anc[0], base_anc[1], basis))
+            updated.append(
+                Stabilizer(
+                    pauli=stab.pauli,
+                    data_qubits=stab.data_qubits,
+                    ancilla_qubits=tuple(ancillas),
+                    uuid=stab.uuid,
+                )
+            )
+
+        return tuple(updated)
 
     @property
     def n_dimensions(self) -> int:
@@ -248,6 +335,29 @@ class Lattice:
             for tuple_, int_ in itertools.product(unit_cells, bases_in_unit_cell)
         ]
         return all_combinations
+
+    def get_qubit_coord(self, qb: tuple[int, ...]) -> tuple[float, ...]:
+        """
+        Return the physical coordinate for a qubit index in this lattice.
+        """
+        list_vectors = [
+            np.array(self.lattice_vectors[i]) * qb[i]
+            for i in range(len(self.lattice_vectors))
+        ]
+        if len(qb) > len(self.lattice_vectors):
+            list_vectors.append(self.basis_vectors[qb[-1]])
+        else:
+            list_vectors.append(self.basis_vectors[0])
+
+        coord = np.sum(np.array(list_vectors), axis=0)
+        return tuple(float(x) for x in coord)
+
+    def get_ancilla_basis_index_for_data(self, data_coord: tuple[int, ...]) -> int:
+        """
+        Return the ancilla basis index to use for a stabilizer anchored on a data
+        qubit coordinate.
+        """
+        return 1
 
     # Default lattices
 
@@ -717,3 +827,314 @@ class Lattice:
         basis_vectors = []
         lattice_vectors = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
         return cls(basis_vectors, lattice_vectors, lattice_size, lattice_type)
+
+
+@dataclass(config=dataclass_config)
+class SeparatedSubgridLattice(Lattice):
+    """
+    Lattice variant that applies fixed offsets per subgrid id when computing
+    physical qubit coordinates.
+
+    Parameters
+    ----------
+    subgrid_offsets : dict[int, tuple[float, ...]]
+        Mapping of subgrid id to coordinate offset.
+    default_offset : tuple[float, ...]
+        Offset applied when a qubit has no subgrid id or no offset defined.
+    """
+
+    subgrid_offsets: dict[int, tuple[float, ...]] = Field(
+        default_factory=dict, validate_default=True
+    )
+    default_offset: tuple[float, ...] = Field(default_factory=lambda: (0.0, 0.0))
+
+    def get_qubit_coord(self, qb: tuple[int, ...]) -> tuple[float, ...]:
+        coord = super().get_qubit_coord(qb)
+        subgrid_id = self.get_subgrid_id(qb)
+        offset = self.subgrid_offsets.get(subgrid_id, self.default_offset)
+        if offset is None:
+            return coord
+        if len(offset) != len(coord):
+            raise ValueError(
+                "Subgrid offset dimension does not match lattice dimension."
+            )
+        return tuple(c + o for c, o in zip(coord, offset, strict=True))
+
+    @classmethod
+    def from_lattice(
+        cls,
+        lattice: Lattice,
+        subgrid_offsets: dict[int, tuple[float, ...]],
+        subgrid_map: dict[tuple[int, ...], int] | None = None,
+        default_offset: tuple[float, ...] | None = None,
+    ):
+        if subgrid_map is None:
+            subgrid_map = lattice.subgrid_map
+        if default_offset is None:
+            default_offset = tuple(0.0 for _ in lattice.lattice_vectors[0])
+        return cls(
+            basis_vectors=lattice.basis_vectors,
+            lattice_vectors=lattice.lattice_vectors,
+            size=lattice.size,
+            lattice_type=LatticeType.SEPARATED_SUBGRID,
+            subgrid_map=subgrid_map,
+            subgrid_offsets=subgrid_offsets,
+            default_offset=default_offset,
+        )
+
+
+@dataclass(config=dataclass_config)
+class BoundaryAncillaSquareLattice(SeparatedSubgridLattice):
+    """
+    Square lattice where data qubits live on an MxN grid and ancillas live on a
+    (M+1)x(N+1) boundary grid with an optional offset.
+    """
+
+    subgrid_sizes: list[tuple[int, int]] | None = Field(
+        default=None, validate_default=True
+    )
+    subgrid_spacing: tuple[int, int] = Field(default_factory=lambda: (2, 2))
+    layout_cols: int | None = None
+    ancilla_basis_by_subgrid: dict[int, int] | None = Field(
+        default=None, validate_default=True
+    )
+
+    def all_qubits(
+        self,
+        size: tuple[int | None, ...] | None = None,
+        force_including_basis: bool = False,
+    ) -> list[tuple[int, ...]]:
+        if self.subgrid_sizes is not None:
+            return list(self.subgrid_map.keys())
+
+        if size is None and self.size is None:
+            raise ValueError("Please specify the `size` parameter.")
+
+        if size is None:
+            data_size = self.size
+        else:
+            data_size = size
+
+        if data_size is None or any(x is None for x in data_size):
+            raise ValueError("Please specify all dimensions in the `size` parameter.")
+
+        if len(data_size) != 2:
+            raise ValueError("Boundary-ancilla lattice requires 2D size.")
+
+        return self._qubits_for_subgrid(data_size, (0, 0))
+
+    @staticmethod
+    def _qubits_for_subgrid(
+        data_size: tuple[int, int],
+        offset: tuple[int, int],
+        ancilla_basis_index: int = 1,
+    ) -> list[tuple[int, int, int]]:
+        data_qubits = [
+            (x + offset[0], y + offset[1], 0)
+            for x in range(data_size[0])
+            for y in range(data_size[1])
+        ]
+        ancilla_qubits = [
+            (x + offset[0], y + offset[1], ancilla_basis_index)
+            for x in range(data_size[0] + 1)
+            for y in range(data_size[1] + 1)
+        ]
+        return data_qubits + ancilla_qubits
+
+    def get_ancilla_basis_index_for_data(self, data_coord: tuple[int, ...]) -> int:
+        subgrid_id = self.get_subgrid_id(data_coord)
+        if self.ancilla_basis_by_subgrid is None or subgrid_id is None:
+            return 1
+        return self.ancilla_basis_by_subgrid.get(subgrid_id, 1)
+
+    @staticmethod
+    def _layout_offsets(
+        sizes: list[tuple[int, int]],
+        spacing: tuple[int, int],
+        layout_cols: int | None,
+    ) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+        if layout_cols is None:
+            layout_cols = int(np.ceil(np.sqrt(len(sizes))))
+
+        rows: list[list[tuple[int, int]]] = []
+        for idx, size in enumerate(sizes):
+            row = idx // layout_cols
+            while len(rows) <= row:
+                rows.append([])
+            rows[row].append(size)
+
+        row_heights_index = [max(size[1] for size in row) for row in rows]
+        row_widths_index = [[size[0] for size in row] for row in rows]
+        row_heights_coord = [max(size[1] + 1 for size in row) for row in rows]
+        row_widths_coord = [[size[0] + 1 for size in row] for row in rows]
+
+        index_offsets: list[tuple[int, int]] = []
+        coord_offsets: list[tuple[int, int]] = []
+        for idx in range(len(sizes)):
+            row = idx // layout_cols
+            col = idx % layout_cols
+            x_index = sum(row_widths_index[row][:col])
+            y_index = sum(row_heights_index[:row])
+            index_offsets.append((x_index, y_index))
+            coord_offsets.append(
+                (
+                    sum(row_widths_coord[row][:col]) + col * spacing[0],
+                    sum(row_heights_coord[:row]) + row * spacing[1],
+                )
+            )
+
+        return index_offsets, coord_offsets
+
+    @classmethod
+    def square_2d_boundary_anc(
+        cls,
+        lattice_size: tuple[int, int] | list[tuple[int, int]] | None = None,
+        data_offset: tuple[float, float] | None = None,
+        ancilla_offset: tuple[float, float] = (0.0, 0.0),
+        subgrid_spacing: tuple[int, int] = (2, 2),
+        layout_cols: int | None = None,
+    ):
+        if data_offset is None:
+            data_offset = (0.5, 0.5)
+            if ancilla_offset != (0.0, 0.0):
+                data_offset = ancilla_offset
+                ancilla_offset = (0.0, 0.0)
+        lattice_type = LatticeType.SQUARE_2D_BOUNDARY_ANC
+        basis_vectors = [
+            [data_offset[0], data_offset[1]],
+            [ancilla_offset[0], ancilla_offset[1]],
+        ]
+        lattice_vectors = [[1, 0], [0, 1]]
+        if lattice_size is None or isinstance(lattice_size, tuple):
+            return cls(basis_vectors, lattice_vectors, lattice_size, lattice_type)
+
+        sizes = list(lattice_size)
+        basis_vectors = [[data_offset[0], data_offset[1]]] + [
+            [ancilla_offset[0], ancilla_offset[1]] for _ in sizes
+        ]
+        index_offsets, coord_offsets = cls._layout_offsets(
+            sizes, subgrid_spacing, layout_cols
+        )
+        subgrid_map: dict[tuple[int, int, int], int] = {}
+        subgrid_offsets: dict[int, tuple[int, int]] = {}
+        ancilla_basis_by_subgrid: dict[int, int] = {}
+        all_qubits = []
+        for subgrid_id, (size, index_offset, coord_offset) in enumerate(
+            zip(sizes, index_offsets, coord_offsets, strict=True)
+        ):
+            ancilla_basis_index = subgrid_id + 1
+            qubits = cls._qubits_for_subgrid(size, index_offset, ancilla_basis_index)
+            all_qubits.extend(qubits)
+            for qb in qubits:
+                subgrid_map[qb] = subgrid_id
+            subgrid_offsets[subgrid_id] = coord_offset
+            ancilla_basis_by_subgrid[subgrid_id] = ancilla_basis_index
+
+        max_x = max(qb[0] for qb in all_qubits)
+        max_y = max(qb[1] for qb in all_qubits)
+        total_size = (max_x + 1, max_y + 1)
+        return cls(
+            basis_vectors=basis_vectors,
+            lattice_vectors=lattice_vectors,
+            size=total_size,
+            lattice_type=lattice_type,
+            subgrid_map=subgrid_map,
+            subgrid_offsets=subgrid_offsets,
+            subgrid_sizes=sizes,
+            subgrid_spacing=subgrid_spacing,
+            layout_cols=layout_cols,
+            ancilla_basis_by_subgrid=ancilla_basis_by_subgrid,
+        )
+
+
+@dataclass(config=dataclass_config)
+class BoundaryAncillaSquareLatticeSubgridIndex(Lattice):
+    """
+    Square lattice with explicit subgrid indices in the qubit coordinates.
+
+    Qubit indices use (x, y, subgrid_x, subgrid_y, b), with b=0 for data and b=1
+    for ancillas. Subgrids are laid out row-major with configurable spacing.
+    """
+
+    subgrid_sizes: list[tuple[int, int]] = Field(default_factory=list)
+    subgrid_spacing: tuple[int, int] = Field(default_factory=lambda: (2, 2))
+    layout_cols: int | None = None
+    data_offset: tuple[float, float] = Field(default_factory=lambda: (0.5, 0.5))
+    ancilla_offset: tuple[float, float] = Field(default_factory=lambda: (0.0, 0.0))
+
+    def all_qubits(
+        self,
+        size: tuple[int | None, ...] | None = None,
+        force_including_basis: bool = False,
+    ) -> list[tuple[int, ...]]:
+        qubits: list[tuple[int, int, int, int, int]] = []
+        layout_cols = self.layout_cols
+        if layout_cols is None:
+            layout_cols = int(np.ceil(np.sqrt(len(self.subgrid_sizes))))
+
+        for idx, (sx, sy) in enumerate(self.subgrid_sizes):
+            sg_y = idx // layout_cols
+            sg_x = idx % layout_cols
+            for x in range(sx):
+                for y in range(sy):
+                    qubits.append((x, y, sg_x, sg_y, 0))
+            for x in range(sx + 1):
+                for y in range(sy + 1):
+                    qubits.append((x, y, sg_x, sg_y, 1))
+        return qubits
+
+    def get_qubit_coord(self, qb: tuple[int, ...]) -> tuple[float, ...]:
+        if len(qb) != 5:
+            raise ValueError("Subgrid-indexed lattice expects 5-tuple coordinates.")
+
+        x, y, sgx, sgy, basis = qb
+        layout_cols = self.layout_cols
+        if layout_cols is None:
+            layout_cols = int(np.ceil(np.sqrt(len(self.subgrid_sizes))))
+
+        # Compute per-row extents for row-major layout.
+        rows: list[list[tuple[int, int]]] = []
+        for idx, size in enumerate(self.subgrid_sizes):
+            row = idx // layout_cols
+            while len(rows) <= row:
+                rows.append([])
+            rows[row].append(size)
+
+        row_widths = [[size[0] + 1 for size in row] for row in rows]
+        row_heights = [max(size[1] + 1 for size in row) for row in rows]
+
+        row = sgy
+        col = sgx
+        x_offset = sum(row_widths[row][:col]) + col * self.subgrid_spacing[0]
+        y_offset = sum(row_heights[:row]) + row * self.subgrid_spacing[1]
+
+        basis_vec = self.data_offset if basis == 0 else self.ancilla_offset
+        return (
+            float(x + x_offset + basis_vec[0]),
+            float(y + y_offset + basis_vec[1]),
+        )
+
+    @classmethod
+    def square_2d_boundary_anc_subgrid(
+        cls,
+        lattice_sizes: list[tuple[int, int]],
+        data_offset: tuple[float, float] = (0.5, 0.5),
+        ancilla_offset: tuple[float, float] = (0.0, 0.0),
+        subgrid_spacing: tuple[int, int] = (2, 2),
+        layout_cols: int | None = None,
+    ):
+        lattice_type = LatticeType.SQUARE_2D_BOUNDARY_ANC_SUBGRID
+        basis_vectors = [[data_offset[0], data_offset[1]], [ancilla_offset[0], ancilla_offset[1]]]
+        lattice_vectors = [[1, 0], [0, 1]]
+        size = None
+        return cls(
+            basis_vectors=basis_vectors,
+            lattice_vectors=lattice_vectors,
+            size=size,
+            lattice_type=lattice_type,
+            subgrid_sizes=lattice_sizes,
+            subgrid_spacing=subgrid_spacing,
+            layout_cols=layout_cols,
+            data_offset=data_offset,
+            ancilla_offset=ancilla_offset,
+        )

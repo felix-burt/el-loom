@@ -25,6 +25,7 @@ from pydantic import Field
 
 from loom.eka.circuit import Circuit, Channel, ChannelType
 from loom.eka.block import Block
+from loom.eka.lattice import Lattice
 from loom.eka.pauli_operator import PauliOperator
 from loom.eka.stabilizer import Stabilizer
 from loom.eka.utilities import SyndromeMissingError
@@ -226,6 +227,9 @@ class InterpretationStep:  # pylint: disable=too-many-instance-attributes,too-ma
         A boolean flag, indicating whether the `InterpretationStep` is frozen. If it is
         set to True (frozen), calling methods which mutate the `InterpretationStep` will
         raise an exception. Defaults to False.
+    lattice : Lattice | None
+        Lattice associated with the interpreted Eka. Optional for backward
+        compatibility.
     """
 
     intermediate_circuit_sequence: tuple[tuple[Circuit, ...], ...] = Field(
@@ -247,6 +251,7 @@ class InterpretationStep:  # pylint: disable=too-many-instance-attributes,too-ma
     logical_observables: tuple[LogicalObservable, ...] = Field(
         default_factory=tuple, validate_default=True
     )
+    lattice: Lattice | None = Field(default=None, validate_default=True)
     stabilizer_evolution: dict[str, tuple[str, ...]] = Field(
         default_factory=dict, validate_default=True
     )

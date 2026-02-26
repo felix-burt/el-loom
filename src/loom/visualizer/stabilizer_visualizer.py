@@ -267,20 +267,7 @@ class StabilizerPlot:  # pylint: disable=too-many-instance-attributes
         list of lattice vectors and b is the list of basis vectors. We put all these
         terms into a list and sum them up in the very end.
         """
-        list_vectors = [
-            np.array(self.lattice.lattice_vectors[i]) * qb[i]
-            for i in range(len(self.lattice.lattice_vectors))
-        ]
-        # If there are more entries in the qubit index than lattice vectors, the last
-        # element in the tuple denotes which basis vector in the unit cell the qubit
-        # belongs to
-        if len(qb) > len(self.lattice.lattice_vectors):
-            list_vectors.append(self.lattice.basis_vectors[qb[-1]])
-        else:
-            # If there is no such entry, the qubit is assumed to belong to the first
-            # basis vector in the unit cell
-            list_vectors.append(self.lattice.basis_vectors[0])
-        return np.sum(np.array(list_vectors), axis=0)
+        return self.lattice.get_qubit_coord(qb)
 
     # pylint: disable=too-many-locals
     def get_stabilizer_traces(

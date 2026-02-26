@@ -91,6 +91,7 @@ class ErrorType(Enum):
     PHASE_FLIP = ("phase-flip", 1)
     DEPOLARIZING1 = ("depolarizing1", 1)
     DEPOLARIZING2 = ("depolarizing2", 1)
+    HERALDED_ERASE = ("heralded_erase", 1)
 
     def __init__(self, label: str, param_count: int):
         self.label = label

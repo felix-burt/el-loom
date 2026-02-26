@@ -33,6 +33,7 @@ from ..interpreter import InterpretationStep
 
 from .op_signature import (
     CLIFFORD_GATES_SIGNATURE,
+    EPR_OP_SIGNATURE,
     OpSignature,
     OpType,
 )
@@ -97,12 +98,12 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         sampler = st.compile_sampler()
         result = sampler.sample(shots=5)
 
-        print(stim_converter.parse_target_run_outcome((result, class_register)))
-
     """
 
     # Support only Clifford operations
-    SUPPORTED_OPERATIONS: frozenset[OpSignature] = CLIFFORD_GATES_SIGNATURE
+    SUPPORTED_OPERATIONS: frozenset[OpSignature] = (
+        CLIFFORD_GATES_SIGNATURE | EPR_OP_SIGNATURE
+    )
 
     SUPPORTED_ERROR_TYPES: frozenset[ErrorType] = frozenset(
         {
@@ -114,6 +115,7 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
             ErrorType.PHASE_FLIP,
             ErrorType.DEPOLARIZING1,
             ErrorType.DEPOLARIZING2,
+            ErrorType.HERALDED_ERASE,
         }
     )
 
@@ -238,7 +240,13 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
             ErrorType.PAULI_CHANNEL.label: "PAULI_CHANNEL_1",
             ErrorType.DEPOLARIZING1.label: "DEPOLARIZE1",
             ErrorType.DEPOLARIZING2.label: "DEPOLARIZE2",
+            ErrorType.HERALDED_ERASE.label: "HERALDED_ERASE",
         }
+
+        def _unsupported_epr(*_args, **_kwargs) -> list[str]:
+            raise ValueError(
+                "EPR gate should be decomposed into H and CX in emit_circuit_program."
+            )
 
         return (
             {
@@ -255,6 +263,7 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
                 op.name: partial(_control_flow_op, op=op.name)
                 for op in self.STIM_CLASSICALLY_CONTROLLED_OPS
             }
+            | {"epr": _unsupported_epr}
         )
 
     @staticmethod
@@ -312,6 +321,9 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         input_circuit: Circuit,
         error_models: list[CircuitErrorModel] | None = None,
         with_ticks: bool = False,
+        with_logical_ticks: bool = False,
+        logical_tick_durations: list[int] | None = None,
+        lattice=None,
     ) -> tuple[
         str, dict[Channel, tuple[str, stim.GateTarget]], dict[Channel, int], int
     ]:
@@ -323,7 +335,13 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         input_circuit : Circuit
             The EKA circuit to convert.
         with_ticks : bool, optional
-            Whether to include TICK instructions in the stim circuit, by default False.
+            Whether to include TICK instructions after every layer, by default False.
+        with_logical_ticks : bool, optional
+            Whether to include TICK instructions only after each logical time step
+            (i.e. top-level circuit tick), by default False.
+        logical_tick_durations : list[int] | None, optional
+            Optional list of logical time step durations. When provided, logical tick
+            boundaries are derived from this list to avoid counting padding ticks.
 
         Returns
         -------
@@ -334,6 +352,10 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         """
         if not isinstance(input_circuit, Circuit):
             raise TypeError("Input must be a Circuit instance.")
+        if with_ticks and with_logical_ticks:
+            raise ValueError(
+                "Only one of with_ticks or with_logical_ticks can be enabled."
+            )
 
         # Initialize an empty stim circuit
         final_instructions = []
@@ -347,7 +369,7 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
             return stim.Circuit("\n".join(final_instructions)), {}, {}, 0
 
         init_instructions, q_chan_to_stim_qubits_map, c_channel_to_rec_idx = (
-            self.emit_init_instructions(input_circuit)
+            self.emit_init_instructions(input_circuit, lattice=lattice)
         )
 
         for init_instr in init_instructions.split("\n"):
@@ -377,6 +399,25 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
                 list[tuple[list[stim.GateTarget], list[Channel]]],
             ]
         ] = []
+        epr_ops_by_layer: list[
+            list[tuple[list[stim.GateTarget], tuple[NoiseArgsKey, ...]]]
+        ] = []
+
+        logical_tick_boundaries = set()
+        if with_logical_ticks:
+            current_end = -1
+            if logical_tick_durations is not None:
+                for duration in logical_tick_durations:
+                    current_end += max(duration, 1)
+                    logical_tick_boundaries.add(current_end)
+            else:
+                for tick in input_circuit.circuit:
+                    if not tick:
+                        duration = 1
+                    else:
+                        duration = max(op.duration for op in tick)
+                    current_end += duration
+                    logical_tick_boundaries.add(current_end)
 
         for layer in Circuit.unroll(input_circuit):
 
@@ -385,6 +426,7 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
             # This is useful to group operations of the same type in one stim
             # instruction, Including associated noise instructions (if any).
             op_dict = defaultdict(list)
+            epr_ops = []
             for op in layer:
                 if op.name == "if-else_circuit":
                     op = self.parse_if_operation(op)
@@ -396,6 +438,24 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
                     for c in op.channels
                     if c.is_quantum()
                 ]
+
+                if op.name == "epr":
+                    self._validate_ops_args(
+                        op.name, len(targets), len(classical_channels)
+                    )
+                    noises = []
+                    for cem in error_models or []:
+                        noise_args = cem.get_gate_error_probability(op)
+                        if noise_args:
+                            noises.append(
+                                NoiseArgsKey(
+                                    e_type=cem.error_type,
+                                    a_mode=cem.application_mode,
+                                    prob=tuple(noise_args),
+                                )
+                            )
+                    epr_ops.append((targets, tuple(noises)))
+                    continue
 
                 # Validation of operation arguments
                 if op.name in classically_controlled_op_names:
@@ -425,12 +485,71 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
                 op_dict[(op.name, tuple(noises))].append((targets, classical_channels))
             # Append the dict of operations for this layer
             stim_instructions_by_layer.append(op_dict)
+            epr_ops_by_layer.append(epr_ops)
 
         # Keep track of the measurement record index to map them to classical channels
         measurement_record_counter = 0
         tick_count = 0
         # Build the stim circuit from the grouped operations
-        for s_layer in stim_instructions_by_layer:
+        def append_noise_instructions(
+            noise: NoiseArgsKey, targets: list[list[stim.GateTarget]]
+        ) -> list[str]:
+            nonlocal measurement_record_counter
+            instructions = self.operations_map[noise.e_type.label](
+                targets=targets, gate_args=noise.prob
+            )
+            if noise.e_type == ErrorType.HERALDED_ERASE:
+                total_targets = sum(len(group) for group in targets)
+                for idx in range(total_targets):
+                    instructions.append(f"DETECTOR rec[-{idx + 1}]")
+                measurement_record_counter += total_targets
+            return instructions
+
+        def append_tick_noise_and_tick(add_tick: bool) -> None:
+            nonlocal tick_count, measurement_record_counter
+            noise_instruction = []
+            for cem in error_models or []:
+                if cem.application_mode == ApplicationMode.END_OF_TICK:
+                    noise_args = cem.get_tick_error_probability(tick_count)
+                    noise_instruction += append_noise_instructions(
+                        NoiseArgsKey(
+                            e_type=cem.error_type,
+                            a_mode=cem.application_mode,
+                            prob=tuple(noise_args),
+                        ),
+                        targets=[
+                            [
+                                value[1]
+                                for key, value in q_chan_to_stim_qubits_map.items()
+                            ]
+                        ],
+                    )
+                if cem.application_mode == ApplicationMode.IDLE_END_OF_TICK:
+                    idle_args = {}
+                    for c, stim_reg in q_chan_to_stim_qubits_map.items():
+                        args = cem.get_idle_tick_error_probability(tick_count, c.id)
+                        if args:
+                            if tuple(args) in idle_args:
+                                idle_args[tuple(args)].append(stim_reg[1])
+                            else:
+                                idle_args[tuple(args)] = [stim_reg[1]]
+                    for args, targets in idle_args.items():
+                        noise_instruction += append_noise_instructions(
+                            NoiseArgsKey(
+                                e_type=cem.error_type,
+                                a_mode=cem.application_mode,
+                                prob=tuple(args),
+                            ),
+                            targets=[targets],
+                        )
+
+            final_instructions.extend(noise_instruction)
+            tick_count += 1
+            if add_tick:
+                final_instructions.append("TICK")
+
+        for layer_index, s_layer in enumerate(stim_instructions_by_layer):
+            epr_ops = epr_ops_by_layer[layer_index]
             for ops, targets_and_channels in s_layer.items():
                 targets, classical_channels = zip(*targets_and_channels)
                 # here the op is a tuple of (op_name, *NoiseArgsKey)
@@ -471,53 +590,43 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
                 for noise in noise_instructions:
                     if noise.a_mode == ApplicationMode.BEFORE_GATE:
                         stim_instructions = (
-                            self.operations_map[noise.e_type.label](
-                                targets=targets, gate_args=noise.prob
-                            )
+                            append_noise_instructions(noise, targets)
                             + stim_instructions
                         )
                     if noise.a_mode == ApplicationMode.AFTER_GATE:
-                        stim_instructions = stim_instructions + self.operations_map[
-                            noise.e_type.label
-                        ](targets=targets, gate_args=noise.prob)
-
-                final_instructions.extend(stim_instructions)
-
-            # Add tick-wise noise if error model is provided
-            noise_instruction = []
-            for cem in error_models or []:
-                if cem.application_mode == ApplicationMode.END_OF_TICK:
-                    noise_args = cem.get_tick_error_probability(tick_count)
-                    noise_instruction += self.operations_map[cem.error_type.label](
-                        targets=[
-                            [
-                                value[1]
-                                for key, value in q_chan_to_stim_qubits_map.items()
-                            ]
-                        ],
-                        gate_args=noise_args,
-                    )
-                if cem.application_mode == ApplicationMode.IDLE_END_OF_TICK:
-                    # group all the target with the same error probabilities together
-                    idle_args = {}
-                    for c, stim_reg in q_chan_to_stim_qubits_map.items():
-                        args = cem.get_idle_tick_error_probability(tick_count, c.id)
-                        if args:
-                            if tuple(args) in idle_args:
-                                idle_args[tuple(args)].append(stim_reg[1])
-                            else:
-                                idle_args[tuple(args)] = [stim_reg[1]]
-                    for args, targets in idle_args.items():
-                        noise_instruction += self.operations_map[cem.error_type.label](
-                            targets=[targets], gate_args=args
+                        stim_instructions = stim_instructions + append_noise_instructions(
+                            noise, targets
                         )
 
-            final_instructions.extend(noise_instruction)
+                final_instructions.extend(stim_instructions)
+            if epr_ops:
+                for targets, noises in epr_ops:
+                    for noise in noises:
+                        if noise.a_mode == ApplicationMode.BEFORE_GATE:
+                            final_instructions.extend(
+                                append_noise_instructions(noise, [targets])
+                            )
 
-            tick_count += 1
-            # Append tick instruction for every eka layer
-            if with_ticks is True:
-                final_instructions.append("TICK")
+                h_targets = [[targets[0]] for targets, _ in epr_ops]
+                final_instructions.extend(self.operations_map["h"](h_targets))
+                add_tick = with_ticks or (
+                    with_logical_ticks and layer_index in logical_tick_boundaries
+                )
+                append_tick_noise_and_tick(add_tick)
+
+                cx_targets = [targets for targets, _ in epr_ops]
+                final_instructions.extend(self.operations_map["cx"](cx_targets))
+                for targets, noises in epr_ops:
+                    for noise in noises:
+                        if noise.a_mode == ApplicationMode.AFTER_GATE:
+                            final_instructions.extend(
+                                append_noise_instructions(noise, [targets])
+                            )
+
+            add_tick = with_ticks or (
+                with_logical_ticks and layer_index in logical_tick_boundaries
+            )
+            append_tick_noise_and_tick(add_tick)
 
         return (
             final_instructions,
@@ -531,6 +640,7 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         input_circuit: Circuit,
         error_models: list[CircuitErrorModel] | None = None,
         with_ticks: bool = False,
+        with_logical_ticks: bool = False,
     ):
         """Convert a Circuit to a text in stim format and
         a mapping of channel labels to stim target or measurement record indices.
@@ -540,7 +650,10 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         input_circuit : Circuit
             The EKA circuit to convert.
         with_ticks : bool, optional
-            Whether to include TICK instructions in the stim circuit, by default False.
+            Whether to include TICK instructions after every layer, by default False.
+        with_logical_ticks : bool, optional
+            Whether to include TICK instructions only after each logical time step
+            (i.e. top-level circuit tick), by default False.
 
         Returns
         -------
@@ -552,7 +665,10 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         if not input_circuit.circuit or len(input_circuit.circuit) == 0:
             return "", {}, {}
         circ_text, quant_dict, rec_dict, _ = self.emit_circuit_program(
-            input_circuit, error_models=error_models, with_ticks=with_ticks
+            input_circuit,
+            error_models=error_models,
+            with_ticks=with_ticks,
+            with_logical_ticks=with_logical_ticks,
         )
         return stim.Circuit("\n".join(circ_text)), quant_dict, rec_dict
 
@@ -561,6 +677,7 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         interpreted_eka: InterpretationStep,
         error_models: list[CircuitErrorModel] | None = None,
         with_ticks: bool = False,
+        with_logical_ticks: bool = False,
     ) -> StimCircuitAndRegisters:
         """
         Convert a InterpretationStep.
@@ -574,7 +691,12 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
             return stim.Circuit(), {}, {}
         stim_circuit_text, quant_dict, rec_dict, measurement_counter = (
             self.emit_circuit_program(
-                input_circuit, error_models=error_models, with_ticks=with_ticks
+                input_circuit,
+                error_models=error_models,
+                with_ticks=with_ticks,
+                with_logical_ticks=with_logical_ticks,
+                logical_tick_durations=interpreted_eka.timeslice_durations,
+                lattice=interpreted_eka.lattice,
             )
         )
         # Get and add detectors to the stim circuit
@@ -657,17 +779,38 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
                 if coords[2] == 0:
                     return (coords[0] + 0.5, coords[1] + 0.5)
                 # Patched up case for proper handling of Color Codes until Lattice
-                # refactor
-                if coords[2] == 2:
-                    return (coords[0] + 0.05, coords[1] + 0.05)
-                raise ValueError(
-                    f"Invalid coordinate {coords}. "
-                    "Coordinates should be in the form (x, y, 0), (x, y, 1)"
-                    " or (x, y, 2)."
-                )
+                # refactor. For other basis indices, offset by a small amount to
+                # keep coordinates distinct while allowing multi-subgrid layouts.
+                if coords[2] >= 2:
+                    offset = 0.05 * coords[2]
+                    return (coords[0] + offset, coords[1] + offset)
             case _:
                 # For other lattice codes raise an error
                 raise ValueError(f"Invalid channel label {eka_coord}.")
+
+    @staticmethod
+    def _eka_to_stim_coordinates_with_lattice(
+        eka_coord: tuple[int, ...] | str,
+        lattice,
+    ) -> int | tuple[float, ...]:
+        if lattice is None:
+            return EkaToStimConverter._eka_to_stim_coordinates(eka_coord)
+
+        if isinstance(eka_coord, tuple):
+            coords = eka_coord
+        else:
+            try:
+                coords = ast.literal_eval(eka_coord)
+            except (ValueError, SyntaxError):
+                coords = None
+
+        if isinstance(coords, tuple):
+            try:
+                return lattice.get_qubit_coord(coords)
+            except Exception:
+                return EkaToStimConverter._eka_to_stim_coordinates(eka_coord)
+
+        return EkaToStimConverter._eka_to_stim_coordinates(eka_coord)
 
     @staticmethod
     def emit_detectors_and_observables(
@@ -728,8 +871,9 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
                     and "time_coordinate" in det.labels
                 ):
                     det_args = list(
-                        EkaToStimConverter._eka_to_stim_coordinates(
-                            det.labels.get("space_coordinates")
+                        EkaToStimConverter._eka_to_stim_coordinates_with_lattice(
+                            det.labels.get("space_coordinates"),
+                            input_istep.lattice,
                         )
                         + det.labels.get("time_coordinate")
                     )
@@ -768,7 +912,7 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         return detector_instructions
 
     def emit_init_instructions(
-        self, circuit: Circuit
+        self, circuit: Circuit, lattice=None
     ) -> tuple[str, dict[Channel, Any], dict[Channel, Any]]:
         """Provide the python code (as a string) to initializes the
         quantum and classical registers, and return the mapping from eka channel to
@@ -796,7 +940,9 @@ class EkaToStimConverter(Converter[StimCircuitAndRegisters, StimOutputRunResult]
         # and add QUBIT_COORDS instructions to the stim circuit if coordinates
         # are provided.
         for i, chan in enumerate(q_channels):
-            stim_coords = EkaToStimConverter._eka_to_stim_coordinates(chan.label)
+            stim_coords = EkaToStimConverter._eka_to_stim_coordinates_with_lattice(
+                chan.label, lattice
+            )
             if stim_coords != 0:
                 q_chan_to_stim_qubits_map[chan] = (stim_coords, stim.GateTarget(i))
                 instructions.append(f"QUBIT_COORDS{stim_coords} {i}")

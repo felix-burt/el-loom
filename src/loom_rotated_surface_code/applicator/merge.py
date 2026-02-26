@@ -17,7 +17,8 @@ limitations under the License.
 
 from itertools import product
 
-from loom.eka import Block, Circuit, PauliOperator, Stabilizer
+from loom.eka import Block, Circuit, PauliOperator, Stabilizer, SyndromeCircuit, Channel
+from loom.eka.syndrome_circuit import build_distributed_ghz_syndrome_circuit
 from loom.eka.utilities import Orientation
 from loom.eka.operations import (
     Merge,
@@ -65,9 +66,7 @@ def merge_consistency_check(  # pylint: disable=too-many-branches
         (5) The alternate pattern of stabilizers is preserved. I.e. the blocks have the
         same upper left 4-body stabilizer if the distance is even, different stabilizer
         if the distance is odd.
-        (6) There needs to be at least one row/column of data qubits between the two
-        blocks.
-        (7) The blocks have a single logical operator.
+        (6) The blocks have a single logical operator.
         Also raises a ValueError if the orientation specified in the operation does not
         match the default orientation.
     """
@@ -186,20 +185,6 @@ def merge_consistency_check(  # pylint: disable=too-many-branches
             context_str + "The alternate pattern of stabilizers is not preserved."
         )
 
-    # 7 - Check that there is at least one row/column of data qubits between the two
-    # blocks
-    if merge_is_horizontal:
-        if block1.upper_left_qubit[0] + block1.size[0] == block2.upper_left_qubit[0]:
-            raise ValueError(
-                context_str
-                + "There is no column of data qubits between the two blocks."
-            )
-    else:
-        if block1.upper_left_qubit[1] + block1.size[1] == block2.upper_left_qubit[1]:
-            raise ValueError(
-                context_str + "There is no row of data qubits between the two blocks."
-            )
-
     return (block1, block2)
 
 
@@ -248,7 +233,7 @@ def create_merge_circuit(
 
     merge_circuit = Circuit(
         name=(
-            f"Merge {blocks[0].unique_label} and {blocks[1].unique_label} into "
+            f"Merge {blocks[0].unique_label} and {blocks [1].unique_label} into "
             f"{operation.output_block_name}"
         ),
         circuit=reset_circuit_seq,
@@ -498,6 +483,7 @@ def create_merge_2_body_stabilizers(
 def merge_stabilizers(  # pylint: disable=too-many-locals
     blocks: tuple[RotatedSurfaceCode, RotatedSurfaceCode],
     merge_is_horizontal: bool,
+    lattice,
 ) -> tuple[list[Stabilizer], list[Stabilizer], list[Stabilizer], dict[str, str]]:
     """Merge the two initial blocks stabilizers into a single lists of stabilizers, the
     list of old stabilizers that are gonna be replaced and the new stabilizers that will
@@ -612,6 +598,48 @@ def merge_stabilizers(  # pylint: disable=too-many-locals
 
     new_2_body_stabs = stabs_top + stabs_bottom + stabs_left + stabs_right
 
+    def ensure_distributed_ancillas(stab: Stabilizer) -> Stabilizer:
+        if lattice is None or not hasattr(lattice, "get_subgrid_id"):
+            return stab
+        if not stab.ancilla_qubits:
+            return stab
+        subgrid_ids = {
+            lattice.get_subgrid_id(qb)
+            for qb in stab.data_qubits
+            if lattice.get_subgrid_id(qb) is not None
+        }
+        if len(subgrid_ids) <= 1:
+            if not subgrid_ids:
+                return stab
+            subgrid_id = next(iter(subgrid_ids))
+            data_qb = next(
+                qb for qb in stab.data_qubits if lattice.get_subgrid_id(qb) == subgrid_id
+            )
+            basis = lattice.get_ancilla_basis_index_for_data(data_qb)
+            ancillas = [(qb[0], qb[1], basis) for qb in stab.ancilla_qubits]
+            if tuple(ancillas) == tuple(stab.ancilla_qubits):
+                return stab
+            return Stabilizer(
+                pauli=stab.pauli,
+                data_qubits=stab.data_qubits,
+                ancilla_qubits=tuple(ancillas),
+                uuid=stab.uuid,
+            )
+        base_anc = stab.ancilla_qubits[0]
+        ancillas = []
+        for subgrid_id in sorted(subgrid_ids):
+            data_qb = next(
+                qb for qb in stab.data_qubits if lattice.get_subgrid_id(qb) == subgrid_id
+            )
+            basis = lattice.get_ancilla_basis_index_for_data(data_qb)
+            ancillas.append((base_anc[0], base_anc[1], basis))
+        return Stabilizer(
+            pauli=stab.pauli,
+            data_qubits=stab.data_qubits,
+            ancilla_qubits=tuple(ancillas),
+            uuid=stab.uuid,
+        )
+
     #    C.3) Find the 2-body stabilizers which weight should be increased
     old_stabs_to_lengthen = [
         stab
@@ -643,7 +671,9 @@ def merge_stabilizers(  # pylint: disable=too-many-locals
     )
 
     #    C.6) Create a single set of stabilizers for the new block
-    new_stabilizers = new_4_body_stabs + new_2_body_stabs
+    new_stabilizers = [
+        ensure_distributed_ancillas(stab) for stab in new_4_body_stabs + new_2_body_stabs
+    ]
 
     new_block_stabilizers = [
         stab
@@ -1026,7 +1056,8 @@ def merge(  # pylint: disable=line-too-long, too-many-locals
         old_stabs_to_lengthen,
         new_stabs_increased_weight,
         new_stabilizer_to_circuit,
-    ) = merge_stabilizers((block1, block2), merge_is_horizontal)
+    ) = merge_stabilizers((block1, block2), merge_is_horizontal, interpretation_step.lattice)
+
 
     #    C.7) Update `stabilizer_evolution` and `stabilizer_updates` for the
     #         stabilizers which have been increased in weight
@@ -1058,6 +1089,7 @@ def merge(  # pylint: disable=line-too-long, too-many-locals
     #    D.5) Update `logical_x/z_updates`
     # Inherit the updates from previous operators (only if the operator has changed),
     # adding the Cbits coming from moving logical operators
+
     interpretation_step.update_logical_operator_updates_MUT(
         operator_type="X",
         logical_operator_id=new_log_x.uuid,
@@ -1083,14 +1115,74 @@ def merge(  # pylint: disable=line-too-long, too-many-locals
         ),
     )
 
+
     # E) NEW BLOCK AND NEW INTERPRETATION STEP
     #    E.1) Create the new block
+    distributed_stabs = [
+        stab for stab in new_block_stabilizers if len(stab.ancilla_qubits) > 1
+    ]
+    ghz_circuits: dict[str, SyndromeCircuit] = {}
+    if distributed_stabs:
+        for stab in distributed_stabs:
+            data_subgrid_ids = [
+                interpretation_step.lattice.get_subgrid_id(qb)
+                for qb in stab.data_qubits
+            ]
+            distinct_subgrids = []
+            for subgrid_id in data_subgrid_ids:
+                if subgrid_id is not None and subgrid_id not in distinct_subgrids:
+                    distinct_subgrids.append(subgrid_id)
+
+            data_groups = [[] for _ in distinct_subgrids]
+            subgrid_index = {
+                subgrid_id: idx for idx, subgrid_id in enumerate(distinct_subgrids)
+            }
+            for qubit, pauli_char, subgrid_id in zip(
+                stab.data_qubits,
+                stab.pauli,
+                data_subgrid_ids,
+                strict=True,
+            ):
+                data_groups[subgrid_index[subgrid_id]].append((qubit, pauli_char))
+
+            ancilla_channels = [
+                Channel(type="quantum", label=f"a{i}")
+                for i in range(len(distinct_subgrids))
+            ]
+            cbit_channels = [
+                Channel(type="classical", label=f"c{i}")
+                for i in range(len(distinct_subgrids))
+            ]
+            data_group_channels = [
+                [
+                    (Channel(type="quantum", label=f"d{gi}_{di}"), pauli_char)
+                    for di, (_, pauli_char) in enumerate(group)
+                ]
+                for gi, group in enumerate(data_groups)
+            ]
+
+            ghz_circuit = build_distributed_ghz_syndrome_circuit(
+                name=f"ghz-{stab.uuid}",
+                ancilla_channels=ancilla_channels,
+                data_groups=data_group_channels,
+                cbit_channels=cbit_channels,
+            )
+            ghz_circuits[stab.uuid] = SyndromeCircuit(
+                pauli=stab.pauli,
+                name=f"ghz-{stab.uuid}",
+                circuit=ghz_circuit,
+            )
+            new_stabilizer_to_circuit[stab.uuid] = ghz_circuits[stab.uuid].uuid
+
+    merged_syndrome_circuits = tuple(block1.syndrome_circuits) + tuple(
+        ghz_circuits.values()
+    )
     merged_block = RotatedSurfaceCode(
         stabilizers=list(new_block_stabilizers),
         logical_x_operators=[new_log_x],
         logical_z_operators=[new_log_z],
         unique_label=operation.output_block_name,
-        syndrome_circuits=block1.syndrome_circuits,
+        syndrome_circuits=merged_syndrome_circuits,
         stabilizer_to_circuit=new_stabilizer_to_circuit,
         skip_validation=not debug_mode,
     )
@@ -1111,6 +1203,7 @@ def merge(  # pylint: disable=line-too-long, too-many-locals
         new_stabs_increased_weight=new_stabs_increased_weight,
         merged_block=merged_block,
     )
+
     interpretation_step.append_syndromes_MUT(merge_syndromes)
 
     # G) JOINT OBSERVABLE

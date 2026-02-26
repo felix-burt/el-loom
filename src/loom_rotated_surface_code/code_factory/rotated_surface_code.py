@@ -18,6 +18,7 @@ limitations under the License.
 # pylint: disable=duplicate-code, too-many-lines
 from __future__ import annotations
 from uuid import uuid4
+from dataclasses import replace
 from functools import cached_property
 from itertools import combinations
 from pydantic.dataclasses import dataclass
@@ -148,7 +149,10 @@ class RotatedSurfaceCode(Block):  # pylint: disable=too-many-public-methods
         """
 
         # Input validation
-        if lattice.lattice_type != LatticeType.SQUARE_2D:
+        if lattice.lattice_type not in (
+            LatticeType.SQUARE_2D,
+            LatticeType.SQUARE_2D_BOUNDARY_ANC,
+        ):
             raise ValueError(
                 "The creation of rotated surface code blocks is "
                 "currently only supported for 2D square lattices. Instead "
@@ -399,10 +403,14 @@ class RotatedSurfaceCode(Block):  # pylint: disable=too-many-public-methods
             stabilizer_to_circuit=stabilizer_to_circuit,
             skip_validation=skip_validation,
         )
-        if position == (0, 0):
-            return block
+        if position != (0, 0):
+            block = block.shift(position)
 
-        return block.shift(position)
+        new_stabs = lattice.apply_distributed_ancillas(block.stabilizers)
+        if new_stabs != tuple(block.stabilizers):
+            block = replace(block, stabilizers=new_stabs, skip_validation=True)
+
+        return block
 
     @staticmethod
     def find_padding(
